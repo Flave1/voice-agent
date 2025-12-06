@@ -172,7 +172,7 @@ export function useVoiceAgent({
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
-      ws.onopen = () => {
+      ws.onopen = async () => {
         setConnectionState("connected");
         setVoiceState("idle");
         
@@ -194,6 +194,47 @@ export function useVoiceAgent({
             },
           },
         }));
+
+        // Start continuous microphone streaming for automatic interruption support
+        try {
+          if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            const stream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                channelCount: 1,
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
+            mediaStreamRef.current = stream;
+
+            const audioContext = new AudioContext();
+            audioContextRef.current = audioContext;
+            const actualSampleRate = audioContext.sampleRate;
+            
+            const source = audioContext.createMediaStreamSource(stream);
+            const processor = audioContext.createScriptProcessor(4096, 1, 1);
+
+            processor.onaudioprocess = (e) => {
+              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                const inputData = e.inputBuffer.getChannelData(0);
+                const pcm16 = resampleAudio(inputData, actualSampleRate);
+                const base64 = arrayBufferToBase64(pcm16.buffer);
+                
+                wsRef.current.send(JSON.stringify({
+                  type: "input_audio_buffer.append",
+                  audio: base64,
+                }));
+              }
+            };
+
+            source.connect(processor);
+            processor.connect(audioContext.destination);
+          }
+        } catch (err) {
+          console.warn("Failed to start continuous microphone stream:", err);
+          // Don't fail connection if microphone access fails - user can still use manual recording
+        }
       };
 
       ws.onmessage = (event) => {
@@ -227,6 +268,13 @@ export function useVoiceAgent({
             case "response.audio.done":
             case "response.output_audio.done":
               setVoiceState("idle");
+              break;
+
+            case "response.interrupted":
+              // OpenAI automatically interrupted because user started speaking
+              stopPlayback();
+              setVoiceState("recording");
+              console.log("AI response interrupted by user speech");
               break;
               
             case "response.audio_transcript.done":
@@ -290,6 +338,24 @@ export function useVoiceAgent({
       return;
     }
 
+    // If microphone is already streaming (for automatic interruption), just update state
+    if (mediaStreamRef.current && audioContextRef.current) {
+      setVoiceState("recording");
+      return;
+    }
+
+    // Check if getUserMedia is available
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      handleError("Microphone access is not supported in this browser. Please use a modern browser like Chrome, Firefox, or Edge.");
+      return;
+    }
+
+    // Check if we're in a secure context (HTTPS or localhost)
+    if (!window.isSecureContext && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") {
+      handleError("Microphone access requires HTTPS. Please access the app via https:// or use localhost.");
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -326,17 +392,27 @@ export function useVoiceAgent({
       
       setVoiceState("recording");
     } catch (err) {
-      if (err instanceof Error && err.name === "NotAllowedError") {
-        handleError("Microphone access denied. Please enable permissions.");
+      if (err instanceof Error) {
+        if (err.name === "NotAllowedError") {
+          handleError("Microphone access denied. Please enable microphone permissions in your browser settings.");
+        } else if (err.name === "NotFoundError") {
+          handleError("No microphone found. Please connect a microphone and try again.");
+        } else if (err.name === "NotReadableError") {
+          handleError("Microphone is already in use by another application. Please close other apps using the microphone.");
+        } else if (err.name === "SecurityError" || err.name === "NotSupportedError") {
+          handleError("Microphone access requires HTTPS. Please access the app via https:// or use localhost.");
+        } else {
+          handleError(`Failed to access microphone: ${err.message || err.name}`);
+        }
       } else {
-        handleError("Failed to access microphone");
+        handleError("Failed to access microphone. Please check your browser permissions and try again.");
       }
     }
   }, [handleError, resampleAudio]);
 
   const stopRecording = useCallback(() => {
-    stopMediaStream();
-    
+    // Don't stop the media stream - keep it running for automatic interruption
+    // Only commit the audio buffer to signal end of current utterance
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({
         type: "input_audio_buffer.commit",
@@ -344,7 +420,7 @@ export function useVoiceAgent({
     }
     
     setVoiceState("processing");
-  }, [stopMediaStream]);
+  }, []);
 
   const toggleRecording = useCallback(() => {
     if (voiceState === "recording") {
