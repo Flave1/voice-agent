@@ -21,6 +21,8 @@ interface UseVoiceAgentReturn {
   clearMessages: () => void;
 }
 
+const TARGET_SAMPLE_RATE = 24000;
+
 export function useVoiceAgent({ 
   config, 
   onError 
@@ -33,9 +35,15 @@ export function useVoiceAgent({
   const wsRef = useRef<WebSocket | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const playbackContextRef = useRef<AudioContext | null>(null);
   const playbackQueueRef = useRef<ArrayBuffer[]>([]);
   const isPlayingRef = useRef(false);
+  const configRef = useRef(config);
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
 
   const clearError = useCallback(() => setError(null), []);
   const clearMessages = useCallback(() => setMessages([]), []);
@@ -61,14 +69,85 @@ export function useVoiceAgent({
       mediaStreamRef.current.getTracks().forEach(track => track.stop());
       mediaStreamRef.current = null;
     }
-    if (processorRef.current) {
-      processorRef.current.disconnect();
-      processorRef.current = null;
+    if (workletNodeRef.current) {
+      workletNodeRef.current.disconnect();
+      workletNodeRef.current = null;
     }
     if (audioContextRef.current && audioContextRef.current.state !== "closed") {
       audioContextRef.current.close();
       audioContextRef.current = null;
     }
+  }, []);
+
+  const stopPlayback = useCallback(() => {
+    playbackQueueRef.current = [];
+    isPlayingRef.current = false;
+    if (playbackContextRef.current && playbackContextRef.current.state !== "closed") {
+      playbackContextRef.current.close();
+      playbackContextRef.current = null;
+    }
+  }, []);
+
+  const resampleAudio = useCallback((inputData: Float32Array, inputSampleRate: number): Int16Array => {
+    const ratio = inputSampleRate / TARGET_SAMPLE_RATE;
+    const outputLength = Math.floor(inputData.length / ratio);
+    const output = new Int16Array(outputLength);
+    
+    for (let i = 0; i < outputLength; i++) {
+      const inputIndex = i * ratio;
+      const lowerIndex = Math.floor(inputIndex);
+      const upperIndex = Math.min(lowerIndex + 1, inputData.length - 1);
+      const fraction = inputIndex - lowerIndex;
+      
+      const interpolated = inputData[lowerIndex] * (1 - fraction) + inputData[upperIndex] * fraction;
+      const clamped = Math.max(-1, Math.min(1, interpolated));
+      output[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    }
+    
+    return output;
+  }, []);
+
+  const playAudioQueue = useCallback(async () => {
+    if (isPlayingRef.current || playbackQueueRef.current.length === 0) {
+      return;
+    }
+    
+    isPlayingRef.current = true;
+    
+    if (!playbackContextRef.current || playbackContextRef.current.state === "closed") {
+      playbackContextRef.current = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+    }
+    
+    const audioContext = playbackContextRef.current;
+    
+    while (playbackQueueRef.current.length > 0 && isPlayingRef.current) {
+      const audioData = playbackQueueRef.current.shift();
+      if (!audioData) continue;
+      
+      try {
+        const pcm16 = new Int16Array(audioData);
+        const float32 = new Float32Array(pcm16.length);
+        for (let i = 0; i < pcm16.length; i++) {
+          float32[i] = pcm16[i] / 32768;
+        }
+        
+        const buffer = audioContext.createBuffer(1, float32.length, TARGET_SAMPLE_RATE);
+        buffer.getChannelData(0).set(float32);
+        
+        const source = audioContext.createBufferSource();
+        source.buffer = buffer;
+        source.connect(audioContext.destination);
+        source.start();
+        
+        await new Promise<void>((resolve) => {
+          source.onended = () => resolve();
+        });
+      } catch (e) {
+        console.error("Audio playback error:", e);
+      }
+    }
+    
+    isPlayingRef.current = false;
   }, []);
 
   const connect = useCallback(async () => {
@@ -82,11 +161,15 @@ export function useVoiceAgent({
     try {
       const response = await fetch("/api/realtime/token");
       if (!response.ok) {
-        throw new Error("Failed to get session token");
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.error || "Failed to get session token");
       }
-      const { token, url } = await response.json();
+      const { url } = await response.json();
 
-      const ws = new WebSocket(url, []);
+      const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = url.replace(/^wss?:/, wsProtocol);
+      
+      const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -96,11 +179,13 @@ export function useVoiceAgent({
         ws.send(JSON.stringify({
           type: "session.update",
           session: {
-            type: "realtime",
-            instructions: config.instructions,
-            voice: config.voice,
+            instructions: configRef.current.instructions,
+            voice: configRef.current.voice,
             input_audio_format: "pcm16",
             output_audio_format: "pcm16",
+            input_audio_transcription: {
+              model: "whisper-1",
+            },
             turn_detection: {
               type: "server_vad",
               threshold: 0.5,
@@ -144,14 +229,10 @@ export function useVoiceAgent({
               setVoiceState("idle");
               break;
               
-            case "response.text.delta":
-            case "response.output_text.delta":
-              break;
-              
-            case "response.text.done":
-            case "response.output_text.done":
-              if (data.text) {
-                addMessage("assistant", data.text);
+            case "response.audio_transcript.done":
+            case "response.output_audio_transcript.done":
+              if (data.transcript) {
+                addMessage("assistant", data.transcript);
               }
               break;
               
@@ -162,7 +243,9 @@ export function useVoiceAgent({
               break;
               
             case "error":
-              handleError(data.error?.message || "An error occurred");
+              const errorMsg = data.error?.message || "An error occurred";
+              console.error("OpenAI Realtime error:", data.error);
+              handleError(errorMsg);
               break;
           }
         } catch (e) {
@@ -170,22 +253,25 @@ export function useVoiceAgent({
         }
       };
 
-      ws.onerror = () => {
+      ws.onerror = (event) => {
+        console.error("WebSocket error:", event);
         handleError("WebSocket connection error");
         setConnectionState("disconnected");
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
+        console.log("WebSocket closed:", event.code, event.reason);
         setConnectionState("disconnected");
         setVoiceState("idle");
         stopMediaStream();
+        stopPlayback();
       };
 
     } catch (err) {
       handleError(err instanceof Error ? err.message : "Failed to connect");
       setConnectionState("disconnected");
     }
-  }, [connectionState, config, addMessage, handleError, stopMediaStream]);
+  }, [connectionState, addMessage, handleError, stopMediaStream, stopPlayback, playAudioQueue]);
 
   const disconnect = useCallback(() => {
     if (wsRef.current) {
@@ -193,10 +279,10 @@ export function useVoiceAgent({
       wsRef.current = null;
     }
     stopMediaStream();
+    stopPlayback();
     setConnectionState("disconnected");
     setVoiceState("idle");
-    playbackQueueRef.current = [];
-  }, [stopMediaStream]);
+  }, [stopMediaStream, stopPlayback]);
 
   const startRecording = useCallback(async () => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
@@ -207,25 +293,25 @@ export function useVoiceAgent({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          sampleRate: 24000,
           channelCount: 1,
           echoCancellation: true,
           noiseSuppression: true,
+          autoGainControl: true,
         },
       });
       mediaStreamRef.current = stream;
 
-      const audioContext = new AudioContext({ sampleRate: 24000 });
+      const audioContext = new AudioContext();
       audioContextRef.current = audioContext;
+      const actualSampleRate = audioContext.sampleRate;
       
       const source = audioContext.createMediaStreamSource(stream);
       const processor = audioContext.createScriptProcessor(4096, 1, 1);
-      processorRef.current = processor;
 
       processor.onaudioprocess = (e) => {
         if (wsRef.current?.readyState === WebSocket.OPEN) {
           const inputData = e.inputBuffer.getChannelData(0);
-          const pcm16 = float32ToPcm16(inputData);
+          const pcm16 = resampleAudio(inputData, actualSampleRate);
           const base64 = arrayBufferToBase64(pcm16.buffer);
           
           wsRef.current.send(JSON.stringify({
@@ -246,7 +332,7 @@ export function useVoiceAgent({
         handleError("Failed to access microphone");
       }
     }
-  }, [handleError]);
+  }, [handleError, resampleAudio]);
 
   const stopRecording = useCallback(() => {
     stopMediaStream();
@@ -271,51 +357,11 @@ export function useVoiceAgent({
           type: "response.cancel",
         }));
       }
-      playbackQueueRef.current = [];
+      stopPlayback();
       setVoiceState("idle");
       startRecording();
     }
-  }, [voiceState, startRecording, stopRecording]);
-
-  const playAudioQueue = useCallback(async () => {
-    if (isPlayingRef.current || playbackQueueRef.current.length === 0) {
-      return;
-    }
-    
-    isPlayingRef.current = true;
-    
-    const audioContext = new AudioContext({ sampleRate: 24000 });
-    
-    while (playbackQueueRef.current.length > 0) {
-      const audioData = playbackQueueRef.current.shift();
-      if (!audioData) continue;
-      
-      try {
-        const pcm16 = new Int16Array(audioData);
-        const float32 = new Float32Array(pcm16.length);
-        for (let i = 0; i < pcm16.length; i++) {
-          float32[i] = pcm16[i] / 32768;
-        }
-        
-        const buffer = audioContext.createBuffer(1, float32.length, 24000);
-        buffer.getChannelData(0).set(float32);
-        
-        const source = audioContext.createBufferSource();
-        source.buffer = buffer;
-        source.connect(audioContext.destination);
-        source.start();
-        
-        await new Promise((resolve) => {
-          source.onended = resolve;
-        });
-      } catch (e) {
-        console.error("Audio playback error:", e);
-      }
-    }
-    
-    await audioContext.close();
-    isPlayingRef.current = false;
-  }, []);
+  }, [voiceState, startRecording, stopRecording, stopPlayback]);
 
   useEffect(() => {
     return () => {
@@ -334,15 +380,6 @@ export function useVoiceAgent({
     clearError,
     clearMessages,
   };
-}
-
-function float32ToPcm16(float32: Float32Array): Int16Array {
-  const pcm16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    const s = Math.max(-1, Math.min(1, float32[i]));
-    pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-  }
-  return pcm16;
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
